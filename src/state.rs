@@ -1,66 +1,74 @@
 use std::{
+    collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, watch};
+use tokio::sync::{RwLock, watch};
 
 use crate::db::Database;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AppState {
     pub(crate) db: Database,
-    pub(crate) directory: Arc<PathBuf>,
+    directory: Arc<PathBuf>,
+    /// Pinged after every committed change so SSE streams re-read the events table.
     pub(crate) changes: watch::Sender<()>,
     pub(crate) stopping: watch::Sender<bool>,
-    pub(crate) transfers: Arc<Semaphore>,
-    pub(crate) hashes: Arc<Semaphore>,
-    locks: Arc<Vec<RwLock<()>>>,
-    chunk_locks: Arc<Vec<Mutex<()>>>,
+    /// Striped per-upload locks: chunk writes share, completion and cancellation exclude.
+    locks: Arc<[RwLock<()>]>,
 }
 
 impl AppState {
     pub(crate) fn open(directory: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(directory.join("files"))?;
         let db = Database::open(&directory.join("homeclip.sqlite3"))?;
-        Ok(Self {
+        let state = Self {
             db,
             directory: Arc::new(directory.to_path_buf()),
             changes: watch::channel(()).0,
             stopping: watch::channel(false).0,
-            transfers: Arc::new(Semaphore::new(8)),
-            hashes: Arc::new(Semaphore::new(1)),
-            locks: Arc::new((0..64).map(|_| RwLock::new(())).collect()),
-            chunk_locks: Arc::new((0..256).map(|_| Mutex::new(())).collect()),
-        })
+            locks: (0..64).map(|_| RwLock::new(())).collect(),
+        };
+        state.remove_orphan_files()?;
+        Ok(state)
     }
 
+    /// IDs come from the database or a freshly generated UUID, never from raw user paths.
     pub(crate) fn file_path(&self, id: &str) -> PathBuf {
-        // Callers obtain IDs from the database or generate a UUID locally.
         self.directory.join("files").join(id)
     }
 
-    fn file_hash(id: &str) -> usize {
+    pub(crate) fn lock(&self, id: &str) -> &RwLock<()> {
         let mut hash = DefaultHasher::new();
         id.hash(&mut hash);
-        hash.finish() as usize
+        &self.locks[hash.finish() as usize % self.locks.len()]
     }
 
-    pub(crate) async fn file_lock(&self, id: &str) -> RwLockWriteGuard<'_, ()> {
-        self.locks[Self::file_hash(id) % self.locks.len()]
-            .write()
-            .await
+    /// Delete a file on disk after its database row is gone. Failures are only logged;
+    /// the next startup sweep removes anything left behind.
+    pub(crate) async fn remove_file(&self, id: &str) {
+        match tokio::fs::remove_file(self.file_path(id)).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, id, "could not remove file");
+            }
+            _ => {}
+        }
     }
 
-    pub(crate) async fn file_read_lock(&self, id: &str) -> RwLockReadGuard<'_, ()> {
-        self.locks[Self::file_hash(id) % self.locks.len()]
-            .read()
-            .await
-    }
-
-    pub(crate) async fn chunk_lock(&self, id: &str, index: u64) -> MutexGuard<'_, ()> {
-        let slot = Self::file_hash(id).wrapping_add(index as usize) % self.chunk_locks.len();
-        self.chunk_locks[slot].lock().await
+    fn remove_orphan_files(&self) -> anyhow::Result<()> {
+        let used: HashSet<String> = self.db.blocking(|db| {
+            db.prepare("SELECT id FROM blobs UNION SELECT id FROM files WHERE blob_id IS NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })?;
+        for entry in std::fs::read_dir(self.directory.join("files"))? {
+            let entry = entry?;
+            if !used.contains(entry.file_name().to_string_lossy().as_ref()) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 }

@@ -1,10 +1,15 @@
 import { computed, markRaw, onBeforeUnmount, ref } from 'vue'
-import { ApiError, api, attachmentSchema, configSchema, errorText, request, uniqueId, uploadSchema, type Attachment } from './api'
+import { ApiError, api, errorText, request, uniqueId, type Attachment, type Upload } from './api'
 import { hashFile } from './fileHash'
 
+/** Must match `CHUNK_SIZE` in `src/files.rs`. */
+const CHUNK_SIZE = 8 * 1024 * 1024
+/** Chunks in flight per file; leaves browser connections free for SSE and the API. */
+const CONCURRENCY = 4
+
 type UploadStatus =
-  | { kind: 'queued' | 'uploading' | 'paused' | 'hashing' }
-  | { kind: 'prehash'; processed: number }
+  | { kind: 'queued' | 'uploading' | 'verifying' }
+  | { kind: 'hashing'; processed: number }
   | { kind: 'error'; message: string }
   | { kind: 'ready'; attachment: Attachment; reused: boolean }
 
@@ -13,147 +18,108 @@ export interface UploadTask {
   file: File
   serverId: string | null
   sha256: string | null
-  received: number
+  uploaded: number
   status: UploadStatus
 }
 
+function sleep(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+  })
+}
+
+/** Attachment queue for the composer. Files upload one at a time, each in parallel chunks. */
 export function useUploads() {
   const tasks = ref<UploadTask[]>([])
-  const active = new Map<string, AbortController>()
-  let config: Promise<{ chunk_size: number; upload_concurrency: number }> | undefined
-  let sending = 0
-  const waiting: Array<() => void> = []
-  let disposed = false
+  let running: { key: string; controller: AbortController } | undefined
   const ready = computed(() => tasks.value.every(task => task.status.kind === 'ready'))
   const attachments = computed(() => tasks.value.flatMap(task => task.status.kind === 'ready' ? [task.status.attachment] : []))
 
-  function accept(task: UploadTask, result: { sha256: string | null }, reused: boolean) {
-    if (result.sha256 !== task.sha256 || task.sha256 === null) {
-      throw new ApiError('服务器 SHA-256 与本地文件不一致，请重新选择文件', 422)
-    }
-    task.status = { kind: 'ready', attachment: attachmentSchema.parse(result), reused }
+  function accept(task: UploadTask, upload: Upload, reused: boolean) {
+    const { sha256 } = upload
+    if (sha256 === null || sha256 !== task.sha256) throw new Error('服务器 SHA-256 与本地文件不一致，请重新选择文件')
+    task.status = { kind: 'ready', attachment: { ...upload, sha256 }, reused }
   }
 
-  async function sendChunk(path: string, file: File, offset: number, end: number, concurrency: number, signal: AbortSignal) {
-    // Share four upload connections across files, leaving room for SSE and API calls.
-    await new Promise<void>((resolve, reject) => {
-      signal.throwIfAborted()
-      function start() { signal.removeEventListener('abort', cancel); sending++; resolve() }
-      function cancel() {
-        const index = waiting.indexOf(start)
-        if (index !== -1) waiting.splice(index, 1)
-        reject(signal.reason)
-      }
-      if (sending < concurrency) start()
-      else { waiting.push(start); signal.addEventListener('abort', cancel, { once: true }) }
-    })
-    try {
-      signal.throwIfAborted()
-      return await api(`${path}/chunks/${offset}`, uploadSchema, {
-        method: 'PUT', body: file.slice(offset, end), signal,
-      })
-    } finally {
-      sending--
-      waiting.shift()?.()
-    }
-  }
-
-  async function run(task: UploadTask, controller: AbortController) {
-    const signal = controller.signal
-    try {
-      if (task.sha256 === null) {
-        task.status = { kind: 'prehash', processed: 0 }
-        task.sha256 = await hashFile({ file: task.file, signal, onProgress: processed => {
-          task.status = { kind: 'prehash', processed }
-        } })
-      }
-      signal.throwIfAborted()
-      config ??= api('/config', configSchema).catch((cause: unknown) => { config = undefined; throw cause })
-      const { chunk_size: chunkSize, upload_concurrency: concurrency } = await config
-      signal.throwIfAborted()
-      task.status = { kind: 'uploading' }
-      if (!task.serverId) {
-        const upload = await api('/uploads', uploadSchema, {
-          method: 'POST', body: JSON.stringify({ name: task.file.name, size: task.file.size, sha256: task.sha256 }), signal,
-        })
-        task.serverId = upload.id
-        if (upload.sha256 !== null) { task.received = upload.uploaded; accept(task, upload, true); return }
-      }
-      const path = `/uploads/${task.serverId}`
-      let failures = 0
-      for (;;) {
-        signal.throwIfAborted()
+  async function sendChunks(task: UploadTask, path: string, from: number, signal: AbortSignal) {
+    let next = from
+    let failed = false
+    async function worker() {
+      while (next < task.file.size && !failed) {
+        const offset = next
+        next = Math.min(offset + CHUNK_SIZE, task.file.size)
         try {
-          const current = await api(path, uploadSchema, { signal })
-          task.received = current.uploaded
-          if (current.sha256 !== null) {
-            accept(task, current, false)
-            return
-          }
-          let offset = current.received
-          while (offset < task.file.size) {
-            const batch: Promise<void>[] = []
-            for (let index = 0; index < concurrency && offset < task.file.size; index++) {
-              const end = Math.min(offset + chunkSize - offset % chunkSize, task.file.size)
-              batch.push(sendChunk(path, task.file, offset, end, concurrency, signal).then(result => {
-                task.received = Math.max(task.received, result.uploaded)
-              }))
-              offset = end
-            }
-            // Settle all outstanding parts before querying progress or starting a retry.
-            const results = await Promise.allSettled(batch)
-            const failed = results.find(result => result.status === 'rejected')
-            if (failed?.status === 'rejected') throw failed.reason
-            failures = 0
-          }
-          task.status = { kind: 'hashing' }
-          const completed = await api(`${path}/complete`, uploadSchema, { method: 'POST', signal })
-          accept(task, completed, false)
-          return
-        } catch (cause) {
-          if (signal.aborted) throw cause
-          if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 409) throw cause
-          if (++failures > 3) throw cause
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve() }, 700 * 2 ** failures)
-            function cancel() { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')) }
-            signal.addEventListener('abort', cancel, { once: true })
+          const progress = await api<Upload>(`${path}/chunks/${offset}`, {
+            method: 'PUT', body: task.file.slice(offset, next), signal,
           })
-          task.status = { kind: 'uploading' }
-        }
+          task.uploaded = Math.max(task.uploaded, progress.uploaded)
+        } catch (cause) { failed = true; throw cause }
       }
-    } catch (cause) {
-      if (!signal.aborted) task.status = { kind: 'error', message: errorText(cause) }
-    } finally {
-      active.delete(task.key)
-      pump()
+    }
+    // Wait for every in-flight chunk before the caller re-queries progress.
+    const results = await Promise.allSettled(Array.from({ length: CONCURRENCY }, worker))
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure) throw failure.reason
+  }
+
+  async function run(task: UploadTask, signal: AbortSignal) {
+    task.sha256 ??= await hashFile(task.file, signal, processed => { task.status = { kind: 'hashing', processed } })
+    task.status = { kind: 'uploading' }
+    if (!task.serverId) {
+      const upload = await api<Upload>('/uploads', {
+        method: 'POST', body: JSON.stringify({ name: task.file.name, size: task.file.size, sha256: task.sha256 }), signal,
+      })
+      task.serverId = upload.id
+      if (upload.sha256 !== null) { task.uploaded = upload.size; accept(task, upload, true); return }
+    }
+    const path = `/uploads/${task.serverId}`
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const progress = await api<Upload>(path, { signal })
+        task.uploaded = progress.uploaded
+        if (progress.sha256 === null) {
+          await sendChunks(task, path, progress.received, signal)
+          task.status = { kind: 'verifying' }
+          accept(task, await api<Upload>(`${path}/complete`, { method: 'POST', signal }), false)
+        } else accept(task, progress, false)
+        return
+      } catch (cause) {
+        // Retry network and server errors; client errors (except races) are final.
+        const final = cause instanceof ApiError && cause.status < 500 && cause.status !== 409
+        if (signal.aborted || final || attempt > 3) throw cause
+        await sleep(700 * 2 ** attempt, signal)
+        task.status = { kind: 'uploading' }
+      }
     }
   }
 
   function pump() {
-    if (disposed) return
-    for (const task of tasks.value) {
-      if (active.size >= 2) break
-      if (task.status.kind !== 'queued' || active.has(task.key)) continue
-      const controller = new AbortController()
-      active.set(task.key, controller)
-      void run(task, controller)
-    }
+    if (running) return
+    const task = tasks.value.find(task => task.status.kind === 'queued')
+    if (!task) return
+    const controller = new AbortController()
+    running = { key: task.key, controller }
+    run(task, controller.signal)
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted) task.status = { kind: 'error', message: errorText(cause) }
+      })
+      .finally(() => { running = undefined; pump() })
   }
+
   function add(files: File[]) {
     tasks.value.push(...files.map(file => ({
-      key: uniqueId(), file: markRaw(file), serverId: null, sha256: null, received: 0, status: { kind: 'queued' } satisfies UploadStatus,
+      key: uniqueId(), file: markRaw(file), serverId: null, sha256: null, uploaded: 0, status: { kind: 'queued' } as const,
     })))
     pump()
   }
-  function pause(task: UploadTask) { task.status = { kind: 'paused' }; active.get(task.key)?.abort() }
-  function resume(task: UploadTask) { task.status = { kind: 'queued' }; pump() }
+  function retry(task: UploadTask) { task.status = { kind: 'queued' }; pump() }
   async function remove(task: UploadTask) {
-    active.get(task.key)?.abort()
+    if (running?.key === task.key) running.controller.abort()
     tasks.value = tasks.value.filter(item => item.key !== task.key)
     if (task.serverId) await request(`/uploads/${task.serverId}`, { method: 'DELETE' })
   }
-  function sent() { tasks.value = [] }
-  onBeforeUnmount(() => { disposed = true; for (const controller of active.values()) controller.abort() })
-  return { tasks, ready, attachments, add, pause, resume, remove, sent }
+  function clear() { tasks.value = [] }
+  onBeforeUnmount(() => running?.controller.abort())
+  return { tasks, ready, attachments, add, retry, remove, clear }
 }

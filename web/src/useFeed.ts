@@ -1,109 +1,118 @@
 import { onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
-import { ApiError, api, changeSchema, errorText, messageSchema, pageSchema, type Message } from './api'
+import { ApiError, api, errorText, type Message, type Page } from './api'
 
+interface Change { id: number; kind: 'upsert' | 'delete'; message_id: number }
+
+const PAGE_SIZE = 40
+
+/** Message list kept in sync over SSE: a snapshot page, then change events after its cursor. */
 export function useFeed() {
   const messages = shallowRef<Message[]>([])
   const query = shallowRef('')
-  const connection = shallowRef<'connecting' | 'online' | 'offline'>('connecting')
+  const online = shallowRef(false)
   const error = shallowRef('')
   const loading = shallowRef(true)
   const nextBefore = shallowRef<number | null>(null)
-  const history = shallowRef<(number | null)[]>([null])
-  const newCount = shallowRef(0)
   let source: EventSource | undefined
-  let abort: AbortController | undefined
   let generation = 0
-  let disposed = false
-  let eventQueue = Promise.resolve()
   let retry: ReturnType<typeof setTimeout> | undefined
+  let events = Promise.resolve()
+
+  function matches(message: Message) {
+    const search = query.value.trim().toLowerCase()
+    return message.text.toLowerCase().includes(search)
+      || message.attachments.some(file => file.name.toLowerCase().includes(search))
+  }
 
   function upsert(message: Message) {
-    const exists = messages.value.some(item => item.id === message.id)
-    const search = query.value.trim().toLowerCase()
-    const matches = message.text.toLowerCase().includes(search) || message.attachments.some(file => file.name.toLowerCase().includes(search))
-    const recent = history.value.length === 1
-    const rest = messages.value.filter(item => item.id !== message.id).map(item =>
-      item.reply_to === message.id ? { ...item, reply_excerpt: message.text.slice(0, 120) } : item)
-    if (matches && (exists || recent)) {
-      messages.value = [...rest, message].sort((a, b) => b.id - a.id).slice(0, 40)
-      if (messages.value.length === 40) nextBefore.value = messages.value.at(-1)?.id ?? null
-    } else {
-      messages.value = rest
-      if (!exists && matches && !recent) newCount.value++
-    }
+    const list = messages.value
+      .filter(item => item.id !== message.id)
+      .map(item => item.reply_to === message.id ? { ...item, reply_excerpt: message.text.slice(0, 120) } : item)
+    const oldest = list.at(-1)?.id ?? 0
+    // Skip messages older than what is loaded; "load older" will bring them in.
+    if (matches(message) && (nextBefore.value === null || message.id > oldest)) list.push(message)
+    messages.value = list.sort((a, b) => b.id - a.id)
   }
 
   function remove(id: number) {
-    messages.value = messages.value.filter(message => message.id !== id).map(message =>
-      message.reply_to === id ? { ...message, reply_to: null, reply_excerpt: null } : message)
+    messages.value = messages.value
+      .filter(message => message.id !== id)
+      .map(message => message.reply_to === id ? { ...message, reply_to: null, reply_excerpt: null } : message)
   }
 
+  async function fetchPage(before: number | null) {
+    const params = new URLSearchParams({ q: query.value.trim(), limit: String(PAGE_SIZE) })
+    if (before !== null) params.set('before', String(before))
+    return await api<Page>(`/messages?${params}`)
+  }
+
+  function onChange(current: number, change: Change) {
+    events = events.then(async () => {
+      if (current !== generation) return
+      if (change.kind === 'delete') { remove(change.message_id); return }
+      try {
+        const message = await api<Message>(`/messages/${change.message_id}`)
+        if (current === generation) upsert(message)
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.status === 404) remove(change.message_id)
+        else throw cause
+      }
+    }).catch(() => { if (current === generation) void refresh() })
+  }
+
+  /** Reload the newest page and reconnect the event stream. */
   async function refresh() {
-    if (disposed) return
     const current = ++generation
     clearTimeout(retry)
-    abort?.abort()
-    abort = new AbortController()
     source?.close()
-    connection.value = 'connecting'
+    online.value = false
     loading.value = true
     error.value = ''
     try {
-      const params = new URLSearchParams({ q: query.value.trim(), limit: '40' })
-      const before = history.value.at(-1)
-      if (before != null) params.set('before', String(before))
-      const page = await api(`/messages?${params}`, pageSchema, { signal: abort.signal })
-      if (current !== generation || disposed) return
+      const page = await fetchPage(null)
+      if (current !== generation) return
       messages.value = page.messages
       nextBefore.value = page.next_before
       source = new EventSource(`/api/events?after=${page.cursor}`)
-      source.onopen = () => { if (current === generation) connection.value = 'online' }
-      source.onerror = () => { if (current === generation) connection.value = 'offline' }
+      source.onopen = () => { online.value = true }
+      source.onerror = () => { online.value = false }
       source.addEventListener('reset', () => { void refresh() })
-      source.addEventListener('change', (event: MessageEvent<string>) => {
-        eventQueue = eventQueue.then(async () => {
-          if (current !== generation || disposed) return
-          const data: unknown = JSON.parse(event.data)
-          const change = changeSchema.parse(data)
-          if (change.kind === 'delete') { remove(change.message_id); return }
-          try {
-            const message = await api(`/messages/${change.message_id}`, messageSchema)
-            if (current === generation && !disposed) upsert(message)
-          } catch (cause) {
-            if (cause instanceof ApiError && cause.status === 404) remove(change.message_id)
-            else throw cause
-          }
-        }).catch(() => {
-          // EventSource has already advanced its cursor. Reload a snapshot if hydration fails.
-          if (current === generation && !disposed) void refresh()
-        })
-      })
+      source.addEventListener('change', event => onChange(current, JSON.parse(event.data) as Change))
     } catch (cause) {
-      if (current !== generation || disposed) return
+      if (current !== generation) return
       error.value = errorText(cause)
-      connection.value = 'offline'
       retry = setTimeout(() => { void refresh() }, 3000)
     } finally {
       if (current === generation) loading.value = false
     }
   }
 
-  function latest() { history.value = [null]; newCount.value = 0; void refresh() }
-  function older() {
-    if (nextBefore.value != null) { history.value = [...history.value, nextBefore.value]; void refresh() }
+  async function loadOlder() {
+    if (nextBefore.value === null || loading.value) return
+    const current = generation
+    loading.value = true
+    try {
+      const page = await fetchPage(nextBefore.value)
+      if (current !== generation) return
+      const known = new Set(messages.value.map(message => message.id))
+      messages.value = [...messages.value, ...page.messages.filter(message => !known.has(message.id))]
+      nextBefore.value = page.next_before
+    } catch (cause) {
+      error.value = errorText(cause)
+    } finally {
+      if (current === generation) loading.value = false
+    }
   }
-  function newer() {
-    if (history.value.length > 1) { history.value = history.value.slice(0, -1); void refresh() }
-  }
+
   watch(query, (_, __, cleanup) => {
-    const timer = setTimeout(latest, 250)
+    const timer = setTimeout(() => { void refresh() }, 250)
     cleanup(() => clearTimeout(timer))
   })
-  function visibility() { if (document.visibilityState === 'visible') void refresh() }
+  function visibility() { if (document.visibilityState === 'visible' && !online.value) void refresh() }
   onMounted(() => { void refresh(); document.addEventListener('visibilitychange', visibility) })
   onBeforeUnmount(() => {
-    disposed = true; generation++; source?.close(); abort?.abort(); clearTimeout(retry)
+    generation++; source?.close(); clearTimeout(retry)
     document.removeEventListener('visibilitychange', visibility)
   })
-  return { messages, query, connection, error, loading, nextBefore, history, newCount, latest, older, newer, upsert, remove }
+  return { messages, query, online, error, loading, nextBefore, refresh, loadOlder, upsert, remove }
 }
